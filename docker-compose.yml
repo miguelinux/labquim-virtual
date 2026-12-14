@@ -1,0 +1,36 @@
+# ============================================================
+# LabQuim Virtual — Orquestación de producción
+#
+#   1) cp .env.example .env      (y define JWT_SECRET)
+#   2) docker compose up -d --build
+#   3) La primera visita crea el admin demo (ver README, sección 4)
+#
+# La carpeta ./db se monta como volumen: la base de datos SQLite
+# sobrevive a reinicios y reconstrucciones del contenedor.
+# ============================================================
+services:
+  labquim:
+    build: .
+    image: labquim-virtual
+    container_name: labquim
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file: .env
+    environment:
+      # Ruta interna del contenedor (tiene prioridad sobre el .env)
+      DATABASE_URL: file:/app/db/custom.db
+    volumes:
+      - ./db:/app/db
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://localhost:3000/').then(r=>process.exit(0)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s

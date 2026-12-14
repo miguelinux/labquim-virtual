@@ -1,0 +1,262 @@
+// ============================================================
+// LabQuim Virtual — Tecnológico Superior de Jalisco (Zapopan)
+// Esquema de Base de Datos (Prisma ORM)
+// SQLite en desarrollo → PostgreSQL en producción
+//   (basta cambiar provider = "postgresql" y DATABASE_URL)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------
+// USUARIOS Y ROLES (RBAC)
+// ------------------------------------------------------------
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String // scrypt: salt$hash (KDF memoria-dura)
+  fullName      String
+  // "ADMIN" | "TEACHER" | "STUDENT" (SQLite no soporta enums Prisma)
+  role          String   @default("STUDENT")
+  controlNumber String? // Número de control (alumnos)
+  career        String? // Carrera (alumnos)
+  group         String? // Grupo asignado, p.ej. "7A" (alumnos)
+  isActive      Boolean  @default(true)
+  mustChangePw  Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions        PracticeSession[]
+  grades          Grade[]
+  auditLogs       AuditLog[]
+  telemetry       TelemetryEvent[]
+  taughtGroups    Group[] @relation("GroupTeacher")
+  customPractices CustomPractice[] @relation("CustomPracticeAuthor")
+  customSessions  CustomPracticeSession[]
+}
+
+// ------------------------------------------------------------
+// PRÁCTICAS DEL MANUAL OFICIAL (1..7)
+// ------------------------------------------------------------
+model Practice {
+  id              Int     @id @default(autoincrement())
+  number          Int     @unique // 1..7
+  title           String
+  subtitle        String
+  description     String
+  objectives      String // Competencia de la práctica
+  safetyNotes     String // Medidas de seguridad específicas
+  theoryQuestions String // JSON: preguntas de marco teórico
+  simMode         String  @default("FICHA") // "TITRATION" | "SPECTRA" | "DENSITY" | "FICHA"
+  isActive        Boolean @default(true)
+
+  sessions PracticeSession[]
+  groupAssignments GroupPractice[]
+}
+
+// ------------------------------------------------------------
+// SESIONES DE PRÁCTICA (una por alumno/práctica, seed estocástico)
+// ------------------------------------------------------------
+model PracticeSession {
+  id           String    @id @default(cuid())
+  userId       String
+  practiceId   Int
+  status       String    @default("IN_PROGRESS") // IN_PROGRESS | COMPLETED
+  seed         Int // Semilla del motor estocástico (anti-plagio)
+  attempts     Int       @default(0)
+  bestScore    Float?
+  conclusions  String? // Conclusiones escritas por el alumno
+  totalTimeMs  Int       @default(0)
+  startedAt    DateTime  @default(now())
+  completedAt  DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  practice  Practice         @relation(fields: [practiceId], references: [id])
+  results   ResultEntry[]
+  telemetry TelemetryEvent[]
+  grades    Grade[]
+
+  @@unique([userId, practiceId])
+  @@index([userId])
+  @@index([practiceId])
+}
+
+// ------------------------------------------------------------
+// RESULTADOS POR INTENTO (tablas de datos, score, métricas)
+// ------------------------------------------------------------
+model ResultEntry {
+  id         String  @id @default(cuid())
+  sessionId  String
+  attemptNo  Int
+  data       String // JSON: tabla de resultados específica de la práctica
+  score      Float?
+  volumeUsed Float? // P6: volumen medio de NaOH gastado (mL)
+  errorPct   Float? // P6: % error vs punto de equivalencia real
+  createdAt  DateTime @default(now())
+
+  session PracticeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, attemptNo])
+  @@index([sessionId])
+}
+
+// ------------------------------------------------------------
+// TELEMETRÍA Y ANALÍTICA DE APRENDIZAJE
+// ------------------------------------------------------------
+model TelemetryEvent {
+  id         String   @id @default(cuid())
+  userId     String
+  sessionId  String?
+  practiceId Int?
+  // SESSION_START | DROP_BATCH | VIRE_REACHED | OVERSHOOT |
+  // SAFETY_ERROR | CONTAMINATION | ATTEMPT_DONE | TABLE_FILLED |
+  // QUIZ_WRONG | QUIZ_RIGHT | SESSION_COMPLETE
+  type       String
+  payload    String // JSON: métricas (ms, gotas, pH, error, ...)
+  occurredAt DateTime @default(now())
+
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session  PracticeSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([practiceId])
+  @@index([type])
+}
+
+// ------------------------------------------------------------
+// CALIFICACIONES (maestro + autoevaluación del sistema)
+// ------------------------------------------------------------
+model Grade {
+  id         String   @id @default(cuid())
+  userId     String
+  sessionId  String?
+  practiceId Int
+  score      Float
+  maxScore   Float    @default(100)
+  source     String   @default("SYSTEM") // SYSTEM | TEACHER
+  feedback   String?
+  gradedById String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  user    User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session PracticeSession? @relation(fields: [sessionId], references: [id])
+
+  @@index([userId])
+  @@index([practiceId])
+}
+
+// ------------------------------------------------------------
+// GRUPOS (creados por el maestro; los alumnos se unen por código)
+// ------------------------------------------------------------
+model Group {
+  id        String   @id @default(cuid())
+  name      String   @unique // p.ej. "7A"
+  code      String   @unique // código corto de invitación, p.ej. "K7Q2AB"
+  teacherId String
+  createdAt DateTime @default(now())
+
+  teacher     User            @relation("GroupTeacher", fields: [teacherId], references: [id], onDelete: Cascade)
+  assignments GroupPractice[]
+
+  @@index([teacherId])
+}
+
+// ------------------------------------------------------------
+// CALENDARIO DE PRÁCTICAS POR GRUPO (habilitación programada)
+// Si un grupo NO tiene registros aquí, todas las prácticas
+// quedan abiertas (compatibilidad). Si tiene registros, cada
+// práctica respeta enabled + ventana opensAt/closesAt.
+// ------------------------------------------------------------
+model GroupPractice {
+  id         String    @id @default(cuid())
+  groupId    String
+  practiceId Int
+  enabled    Boolean   @default(true)
+  opensAt    DateTime? // ventana de disponibilidad (opcional)
+  closesAt   DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  group    Group    @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  practice Practice @relation(fields: [practiceId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, practiceId])
+  @@index([groupId])
+}
+
+// ------------------------------------------------------------
+// AUDITORÍA DE ACCESOS Y ACCIONES ADMINISTRATIVAS
+// ------------------------------------------------------------
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actorEmail String?
+  // LOGIN | LOGIN_FAILED | LOGOUT | CREATE_USER | UPDATE_USER |
+  // DELETE_USER | EXPORT_BACKUP | GRADE_SET
+  action     String
+  target     String?
+  details    String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([action])
+  @@index([createdAt])
+}
+
+// ------------------------------------------------------------
+// PRÁCTICAS PERSONALIZADAS DEL DOCENTE
+// El profesor arma sus propias prácticas con el catálogo de
+// material de laboratorio y reactivos, define indicaciones,
+// combinaciones esperadas (motor de simulación genérico) y
+// cuestionario. Publicarlas las hace visibles a sus alumnos.
+// ------------------------------------------------------------
+model CustomPractice {
+  id          String   @id @default(cuid())
+  createdBy   String
+  title       String
+  subtitle    String   @default("")
+  objective   String   @default("")
+  hazards     String   @default("[]")  // JSON: string[] (peligros específicos)
+  content     String   @default("{}")  // JSON: CustomContent (secciones + experimento + cuestionario)
+  isPublished Boolean  @default(false) // Publicada a los alumnos
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  author   User                    @relation("CustomPracticeAuthor", fields: [createdBy], references: [id], onDelete: Cascade)
+  sessions CustomPracticeSession[]
+
+  @@index([createdBy])
+}
+
+// ------------------------------------------------------------
+// SESIONES DE PRÁCTICAS PERSONALIZADAS (una por alumno/práctica)
+// ------------------------------------------------------------
+model CustomPracticeSession {
+  id           String    @id @default(cuid())
+  userId       String
+  practiceId   String
+  status       String    @default("IN_PROGRESS") // IN_PROGRESS | COMPLETED
+  attempts     Int       @default(0)
+  bestScore    Float?
+  conclusions  String?
+  progress     String    @default("{}") // JSON: pasos hechos, registros del experimento, quiz
+  startedAt    DateTime  @default(now())
+  completedAt  DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  user     User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  practice CustomPractice @relation(fields: [practiceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, practiceId])
+  @@index([userId])
+  @@index([practiceId])
+}
